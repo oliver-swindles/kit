@@ -1,4 +1,4 @@
-import { parse, serialize } from 'cookie';
+import { parseCookie, stringifySetCookie } from 'cookie';
 import { DEV } from 'esm-env';
 import { normalize_path, resolve } from '../../utils/url.js';
 import { add_data_suffix } from '../pathname.js';
@@ -44,12 +44,68 @@ function generate_cookie_key(domain, path, name) {
 }
 
 /**
+ * A wrapper around `stringifySetCookie` that provides a fallback for invalid characters.
+ * This prevents breaking changes in 2.x by catching validation errors from the `cookie`
+ * library and downgrading them to warnings.
+ * TODO 3.0: Remove and let the library throw an error.
+ * @param {string} name
+ * @param {string} value
+ * @param {import('cookie').SerializeOptions} options
+ * @returns {string}
+ */
+function safe_stringify(name, value, options) {
+	try {
+		return stringifySetCookie(name, value, options);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+
+		console.warn(
+			`SvelteKit: The cookie "${name}" has invalid characters and will fail to set in future versions. Error: ${message}`
+		);
+
+		// Sanitize attributes to prevent header injection.
+		// Strip semicolons, spaces and control characters (\x00-\x1F, \x7F)
+		const sanitize = /** @param {string | undefined} val */ (val) =>
+			// eslint-disable-next-line no-control-regex
+			val ? val.replace(/[; \x00-\x1F\x7F]/g, '') : val;
+
+		// Use custom encoder if provided, otherwise default to encodeURIComponent
+		const encoder = options.encode || encodeURIComponent;
+		const encoded_name = sanitize(encoder(name));
+		const encoded_value = sanitize(encoder(value));
+
+		let str = `${encoded_name}=${encoded_value}`;
+
+		if (options.path) str += `; Path=${sanitize(options.path)}`;
+		if (options.domain) str += `; Domain=${sanitize(options.domain)}`;
+		if (options.httpOnly) str += '; HttpOnly';
+		if (options.secure) str += '; Secure';
+		if (options.maxAge != null) str += `; Max-Age=${Math.floor(Number(options.maxAge))}`;
+		if (options.expires instanceof Date) str += `; Expires=${options.expires.toUTCString()}`;
+		if (options.partitioned) str += '; Partitioned';
+		if (options.sameSite) {
+			const sameSite =
+				typeof options.sameSite === 'string'
+					? options.sameSite.toLowerCase()
+					: options.sameSite === true
+						? 'lax'
+						: null;
+			if (sameSite === 'lax') str += '; SameSite=Lax';
+			else if (sameSite === 'strict') str += '; SameSite=Strict';
+			else if (sameSite === 'none') str += '; SameSite=None';
+		}
+
+		return str;
+	}
+}
+
+/**
  * @param {Request} request
  * @param {URL} url
  */
 export function get_cookies(request, url) {
 	const header = request.headers.get('cookie') ?? '';
-	const initial_cookies = parse(header, { decode: (value) => value });
+	const initial_cookies = parseCookie(header, { decode: (value) => value });
 
 	/** @type {string | undefined} */
 	let normalized_url;
@@ -57,7 +113,7 @@ export function get_cookies(request, url) {
 	/** @type {Map<string, import('./page/types.js').Cookie>} */
 	const new_cookies = new Map();
 
-	/** @type {import('cookie').CookieSerializeOptions} */
+	/** @type {import('cookie').SerializeOptions} */
 	const defaults = {
 		httpOnly: true,
 		sameSite: 'lax',
@@ -73,7 +129,7 @@ export function get_cookies(request, url) {
 
 		/**
 		 * @param {string} name
-		 * @param {import('cookie').CookieParseOptions} [opts]
+		 * @param {import('cookie').ParseOptions} [opts]
 		 */
 		get(name, opts) {
 			// Look for the most specific matching cookie from new_cookies
@@ -91,7 +147,7 @@ export function get_cookies(request, url) {
 				return best_match.options.maxAge === 0 ? undefined : best_match.value;
 			}
 
-			const req_cookies = parse(header, { decode: opts?.decode });
+			const req_cookies = parseCookie(header, { decode: opts?.decode });
 			const cookie = req_cookies[name]; // the decoded string or undefined
 
 			// in development, if the cookie was set during this session with `cookies.set`,
@@ -115,10 +171,10 @@ export function get_cookies(request, url) {
 		},
 
 		/**
-		 * @param {import('cookie').CookieParseOptions} [opts]
+		 * @param {import('cookie').ParseOptions} [opts]
 		 */
 		getAll(opts) {
-			const cookies = parse(header, { decode: opts?.decode });
+			const cookies = parseCookie(header, { decode: opts?.decode });
 
 			// Group cookies by name and find the most specific one for each name
 			const lookup = new Map();
@@ -142,7 +198,7 @@ export function get_cookies(request, url) {
 				cookies[c.name] = c.value;
 			}
 
-			return Object.entries(cookies).map(([name, value]) => ({ name, value }));
+			return Object.entries(cookies).map(([name, value]) => ({ name, value: value ?? '' }));
 		},
 
 		/**
@@ -191,7 +247,7 @@ export function get_cookies(request, url) {
 				path = resolve(normalized_url, path);
 			}
 
-			return serialize(name, value, { ...defaults, ...options, path });
+			return safe_stringify(name, value, { ...defaults, ...options, path });
 		}
 	};
 
@@ -200,7 +256,7 @@ export function get_cookies(request, url) {
 	 * @param {string | null} header
 	 */
 	function get_cookie_header(destination, header) {
-		/** @type {Record<string, string>} */
+		/** @type {Record<string, string | undefined>} */
 		const combined_cookies = {
 			// cookies sent by the user agent have lowest precedence
 			...initial_cookies
@@ -217,14 +273,14 @@ export function get_cookies(request, url) {
 
 		// explicit header has highest precedence
 		if (header) {
-			const parsed = parse(header, { decode: (value) => value });
+			const parsed = parseCookie(header, { decode: (value) => value });
 			for (const name in parsed) {
 				combined_cookies[name] = parsed[name];
 			}
 		}
 
 		return Object.entries(combined_cookies)
-			.map(([name, value]) => `${name}=${value}`)
+			.map(([name, value]) => `${name}=${value ?? ''}`)
 			.join('; ');
 	}
 
@@ -254,7 +310,7 @@ export function get_cookies(request, url) {
 		new_cookies.set(cookie_key, cookie);
 
 		if (DEV) {
-			const serialized = serialize(name, value, cookie.options);
+			const serialized = safe_stringify(name, value, cookie.options);
 			if (text_encoder.encode(serialized).byteLength > MAX_COOKIE_SIZE) {
 				throw new Error(`Cookie "${name}" is too large, and will be discarded by the browser`);
 			}
@@ -313,14 +369,14 @@ export function path_matches(path, constraint) {
 export function add_cookies_to_headers(headers, cookies) {
 	for (const new_cookie of cookies) {
 		const { name, value, options } = new_cookie;
-		headers.append('set-cookie', serialize(name, value, options));
+		headers.append('set-cookie', safe_stringify(name, value, options));
 
 		// special case — for routes ending with .html, the route data lives in a sibling
 		// `.html__data.json` file rather than a child `/__data.json` file, which means
 		// we need to duplicate the cookie
 		if (options.path.endsWith('.html')) {
 			const path = add_data_suffix(options.path);
-			headers.append('set-cookie', serialize(name, value, { ...options, path }));
+			headers.append('set-cookie', safe_stringify(name, value, { ...options, path }));
 		}
 	}
 }
